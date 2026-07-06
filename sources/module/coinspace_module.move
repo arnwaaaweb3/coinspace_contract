@@ -6,6 +6,7 @@ module coinspace_contract::coinspace_module {
 
     use sui::event;
     use sui::clock::{Self, Clock};
+    use sui::dynamic_object_field as dof;
     
     // Import error codes terpusat
     use coinspace_contract::coinspace_errors;
@@ -323,6 +324,122 @@ module coinspace_contract::coinspace_module {
         )
     }
 
+    // ============================================================
+    //  REGISTRY STRUCT (untuk integrasi dengan AccessReceipt)
+    // ============================================================
+    public struct ModuleRegistry has key, store {
+        id: UID,
+        registry_id: address, // Alamat permanen untuk AccessReceipt
+        creator: address,
+        current_version: u64,
+    }
+
+    public fun publish_module_v2(
+        title: vector<u8>,
+        description: vector<u8>,
+        arweave_url: vector<u8>,
+        price: u64,
+        module_type: u8,
+        max_supply: u64,
+        creator_royalty_bps: u64,
+        file_size_bytes: u64,
+        content_hash: vector<u8>,
+        clock: &Clock,
+        ctx: &mut TxContext,
+    ) {
+    let creator = tx_context::sender(ctx);
+    let timestamp = clock::timestamp_ms(clock);
+
+    // Validasi dasar (Tetap aman seperti versi sebelumnya)
+    assert!(file_size_bytes <= 15_728_640, coinspace_errors::e_file_too_large()); // Batas 15MB [cite: 1093, 1531]
+    assert!(creator_royalty_bps <= 10_000, coinspace_errors::e_invalid_royalty()); // Max 100%
+
+    // 1. Buat Objek Induk Registry Terlebih Dahulu
+    let mut registry = ModuleRegistry {
+        id: object::new(ctx),
+        registry_id: @0x0, // Akan diisi di bawah
+        creator,
+        current_version: 1,
+    };
+    registry.registry_id = object::uid_to_address(&registry.id);
+
+    // 2. Buat Objek Materi (PaidModule) Versi 1
+    let new_module = PaidModule {
+        id: object::new(ctx),
+        title,
+        description,
+        creator,
+        arweave_url,
+        price,
+        module_type,
+        max_supply,
+        current_supply: 0,
+        creator_royalty_bps,
+        file_size_bytes,
+        content_hash,
+        report_count: 0,
+        is_hidden: false,
+        created_at: timestamp,
+        updated_at: timestamp,
+    };
+
+    // 3. KUNCI PaidModule ke dalam Registry menggunakan Dynamic Object Field (DOF)
+    // Angka 1 menandakan Version 1
+    dof::add(&mut registry.id, 1u64, new_module);
+
+    // 4. Sebar Registry ke Publik agar bisa dibeli lewat meja khusus
+    transfer::share_object(registry);
+    }
+
+    // --- FUNGSI REVISI JALUR CEPAT (Dosen Melakukan Update Materi) ---
+    public fun push_module_revision(
+        registry: &mut ModuleRegistry,
+        new_arweave_url: vector<u8>,
+        new_file_size: u64,
+        new_content_hash: vector<u8>,
+        clock: &Clock,
+        ctx: &mut TxContext
+    ) {
+        let sender = tx_context::sender(ctx);
+        // Proteksi: Hanya boleh dieksekusi oleh Dosen pemilik sah!
+        assert!(sender == registry.creator, coinspace_errors::e_not_creator());
+        let old_version = registry.current_version;
+        let new_version = old_version + 1;
+
+        // Ambil referensi modul lama dari laci DOF secara mutabel
+        let old_module: &mut PaidModule = dof::borrow_mut(&mut registry.id, old_version);
+    
+        // ✅ CARA BENAR DI MOVE: Bongkar tuple menjadi variabel lepasan dulu!
+        let (current_supply, max_supply, _is_exhausted) = get_supply_info(old_module);
+        let (created_at, _updated_at) = get_timestamps(old_module);
+
+        // Gandakan konfigurasi kritis tapi ganti payload file barunya
+        let updated_module = PaidModule {
+            id: object::new(ctx),
+            title: get_title(old_module), // Gunakan getter internal langsung
+            description: get_description(old_module),
+            creator: registry.creator,
+            arweave_url: new_arweave_url, // URL baru di Arweave
+            price: get_price(old_module), 
+            module_type: get_module_type(old_module),
+            max_supply,        // Masukkan hasil bongkar tuple tadi di sini
+            current_supply,    // Masukkan hasil bongkar tuple tadi di sini
+            creator_royalty_bps: get_royalty_bps(old_module),
+            file_size_bytes: new_file_size,
+            content_hash: new_content_hash,
+            report_count: 0,
+            is_hidden: false,
+            created_at,        // Masukkan hasil bongkar tuple tadi di sini
+            updated_at: clock::timestamp_ms(clock), // Waktu modifikasi baru
+        };
+
+        // Masukkan versi terbaru ke slot versi berikutnya
+        dof::add(&mut registry.id, new_version, updated_module);
+    
+        // Naikkan penunjuk versi aktif platform
+        registry.current_version = new_version;
+    }
+    
     // ============================================================
     // TEST HELPERS (hanya untuk unit test)
     // ============================================================
